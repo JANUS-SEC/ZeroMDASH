@@ -525,6 +525,29 @@ def validate_hypothesis_review(
         return None, "coverage_verdict.status must be closed or open"
     if not _nonempty(coverage.get("reasoning")):
         return None, "coverage_verdict.reasoning is empty"
+    required = _object_list(value.get("required_hypotheses"))
+    if required is None:
+        return None, "required_hypotheses must be an array"
+    required_ids, error = _ids(required, "hypothesis_id") if required else ([], "")
+    if error:
+        return None, f"required_hypotheses: {error}"
+    if set(required_ids) & result_ids:
+        return None, "required_hypotheses must use new hypothesis IDs"
+    required_by_id = {
+        _nonempty(item.get("hypothesis_id")): item
+        for item in required
+    }
+    for index, hypothesis in enumerate(required):
+        _, error = validate_hypothesis_definition(
+            hypothesis,
+            obligation_ids=obligation_ids,
+            prefix=f"required_hypotheses[{index}]",
+        )
+        if error:
+            return None, error
+    normalized = dict(value)
+    normalized_coverage = dict(coverage)
+    normalized["coverage_verdict"] = normalized_coverage
     counterexample_error = _validate_counterexample_attempts(
         coverage.get("counterexample_attempts"),
         coverage.get("unresolved_cases"),
@@ -541,40 +564,93 @@ def validate_hypothesis_review(
         return None, f"coverage_verdict.obligation_assessments: {error}"
     if set(assessment_ids) != obligation_ids:
         return None, "coverage_verdict must assess every coverage obligation exactly once"
-    for index, assessment in enumerate(assessments):
+    normalized_assessments: list[dict[str, Any]] = []
+    for index, original_assessment in enumerate(assessments):
+        assessment = dict(original_assessment)
         status = _nonempty(assessment.get("status")).lower()
         if status not in {"satisfied", "open"}:
             return None, f"obligation_assessments[{index}].status is invalid"
         if not _nonempty(assessment.get("reasoning")):
             return None, f"obligation_assessments[{index}].reasoning is empty"
+        obligation_id = _nonempty(assessment.get("obligation_id"))
         mapped = assessment.get("hypothesis_ids")
-        if not isinstance(mapped, list) or any(_nonempty(item) not in result_ids for item in mapped):
-            return None, f"obligation_assessments[{index}].hypothesis_ids references unknown hypothesis"
+        if not isinstance(mapped, list) or any(not _nonempty(item) for item in mapped):
+            return None, f"obligation_assessments[{index}].hypothesis_ids must contain non-empty IDs"
+        pending = assessment.get("required_hypothesis_ids", [])
+        if not isinstance(pending, list) or any(not _nonempty(item) for item in pending):
+            return None, (
+                f"obligation_assessments[{index}].required_hypothesis_ids "
+                "must contain non-empty IDs"
+            )
+        pending_ids = [_nonempty(item) for item in pending]
+        # Older prompts mixed pending requirements into the evidence-bearing
+        # array. Preserve their obligation link without treating it as evidence.
+        for hypothesis_id in [_nonempty(item) for item in mapped]:
+            if hypothesis_id not in result_ids:
+                hypothesis = required_by_id.get(hypothesis_id)
+                if hypothesis is None:
+                    return None, (
+                        f"obligation_assessments[{index}].hypothesis_ids "
+                        f"references unknown hypothesis: {hypothesis_id}"
+                    )
+                if obligation_id not in {
+                    _nonempty(item) for item in hypothesis.get("obligation_ids", [])
+                }:
+                    return None, (
+                        f"obligation_assessments[{index}].hypothesis_ids "
+                        f"references required hypothesis for another obligation: "
+                        f"{hypothesis_id}"
+                    )
+                if hypothesis_id not in pending_ids:
+                    pending_ids.append(hypothesis_id)
+        mapped_ids = [_nonempty(item) for item in mapped if _nonempty(item) in result_ids]
+        if set(mapped_ids) & set(pending_ids):
+            return None, (
+                f"obligation_assessments[{index}] mixes evidence and pending "
+                "hypothesis IDs"
+            )
+        unknown_pending = set(pending_ids) - set(required_ids)
+        if unknown_pending:
+            return None, (
+                f"obligation_assessments[{index}].required_hypothesis_ids "
+                "references unknown required hypothesis: "
+                + ", ".join(sorted(unknown_pending))
+            )
+        if status == "satisfied" and pending_ids:
+            return None, (
+                f"obligation_assessments[{index}] cannot be satisfied by "
+                "required hypotheses"
+            )
+        for hypothesis_id in pending_ids:
+            if obligation_id not in {
+                _nonempty(item)
+                for item in required_by_id[hypothesis_id].get("obligation_ids", [])
+            }:
+                return None, (
+                    f"obligation_assessments[{index}].required_hypothesis_ids "
+                    f"references hypothesis for another obligation: {hypothesis_id}"
+                )
         if (
-            _nonempty(assessment.get("status")).lower() == "satisfied"
-            and not set(mapped) & retained_ids
+            status == "satisfied"
+            and not set(mapped_ids) & retained_ids
         ):
             return None, (
                 f"obligation_assessments[{index}] cannot be satisfied only by "
                 "merged or rejected discoveries"
             )
-
-    required = _object_list(value.get("required_hypotheses"))
-    if required is None:
-        return None, "required_hypotheses must be an array"
-    required_ids, error = _ids(required, "hypothesis_id") if required else ([], "")
-    if error:
-        return None, f"required_hypotheses: {error}"
-    if set(required_ids) & result_ids:
-        return None, "required_hypotheses must use new hypothesis IDs"
-    for index, hypothesis in enumerate(required):
-        _, error = validate_hypothesis_definition(
-            hypothesis,
-            obligation_ids=obligation_ids,
-            prefix=f"required_hypotheses[{index}]",
-        )
-        if error:
-            return None, error
+        if status == "open" and required and not pending_ids and not mapped_ids:
+            return None, (
+                f"obligation_assessments[{index}] must map open coverage to "
+                "existing or required hypotheses"
+            )
+        assessment["hypothesis_ids"] = mapped_ids
+        if pending_ids:
+            assessment["required_hypothesis_ids"] = pending_ids
+        else:
+            assessment.pop("required_hypothesis_ids", None)
+        normalized_assessments.append(assessment)
+    normalized_coverage["obligation_assessments"] = normalized_assessments
+    assessments = normalized_assessments
 
     terminal = all(
         _nonempty(item.get("verdict")).lower() in _TERMINAL_VERDICTS
@@ -609,7 +685,6 @@ def validate_hypothesis_review(
             "package_decision=revise requires a revise hypothesis verdict or "
             "at least one required hypothesis"
         )
-    normalized = dict(value)
     normalized["new_hypothesis_decisions"] = decisions
     normalized.pop("discovery_decisions", None)
     return normalized, ""

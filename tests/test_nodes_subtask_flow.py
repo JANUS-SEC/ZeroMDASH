@@ -5423,6 +5423,95 @@ class InvestigateSubtaskTest(unittest.TestCase):
         self.assertIsNone(parsed)
         self.assertIn("exactly one verdict", detail)
 
+    def test_open_review_normalizes_legacy_required_hypothesis_reference(self):
+        required = {
+            "hypothesis_id": "spec-028:req-03",
+            "statement": "verify the remaining teardown ordering",
+            "obligation_ids": ["spec-028:obl-cred"],
+        }
+        review = _closed_hypothesis_review()
+        review["package_decision"] = "revise"
+        review["coverage_verdict"]["status"] = "open"
+        assessment = review["coverage_verdict"]["obligation_assessments"][0]
+        assessment["status"] = "open"
+        assessment["hypothesis_ids"].append(required["hypothesis_id"])
+        review["required_hypotheses"] = [required]
+
+        parsed, detail = nodes.validate_hypothesis_review(
+            review,
+            subtask=_hypothesis_package_subtask(),
+            investigation=_hypothesis_batch_investigation(),
+        )
+
+        self.assertIsNotNone(parsed, detail)
+        assessment = parsed["coverage_verdict"]["obligation_assessments"][0]
+        self.assertEqual(assessment["hypothesis_ids"], ["spec-028:hyp-cred"])
+        self.assertEqual(assessment["required_hypothesis_ids"], ["spec-028:req-03"])
+
+    def test_required_hypothesis_reference_cannot_satisfy_obligation(self):
+        review = _closed_hypothesis_review()
+        review["required_hypotheses"] = [
+            {
+                "hypothesis_id": "spec-028:req-03",
+                "statement": "verify the remaining teardown ordering",
+                "obligation_ids": ["spec-028:obl-cred"],
+            }
+        ]
+        review["coverage_verdict"]["obligation_assessments"][0][
+            "required_hypothesis_ids"
+        ] = ["spec-028:req-03"]
+
+        parsed, detail = nodes.validate_hypothesis_review(
+            review,
+            subtask=_hypothesis_package_subtask(),
+            investigation=_hypothesis_batch_investigation(),
+        )
+
+        self.assertIsNone(parsed)
+        self.assertIn("cannot be satisfied by required hypotheses", detail)
+
+    def test_open_review_rejects_unknown_hypothesis_reference(self):
+        review = _closed_hypothesis_review()
+        review["package_decision"] = "revise"
+        review["coverage_verdict"]["status"] = "open"
+        assessment = review["coverage_verdict"]["obligation_assessments"][0]
+        assessment["status"] = "open"
+        assessment["hypothesis_ids"] = ["spec-028:does-not-exist"]
+        review["hypothesis_verdicts"][0]["verdict"] = "revise"
+
+        parsed, detail = nodes.validate_hypothesis_review(
+            review,
+            subtask=_hypothesis_package_subtask(),
+            investigation=_hypothesis_batch_investigation(),
+        )
+
+        self.assertIsNone(parsed)
+        self.assertIn("spec-028:does-not-exist", detail)
+
+    def test_open_review_rejects_cross_obligation_required_reference(self):
+        review = _closed_hypothesis_review()
+        review["package_decision"] = "revise"
+        review["coverage_verdict"]["status"] = "open"
+        assessment = review["coverage_verdict"]["obligation_assessments"][0]
+        assessment["status"] = "open"
+        review["required_hypotheses"] = [
+            {
+                "hypothesis_id": "spec-028:req-03",
+                "statement": "verify a different obligation",
+                "obligation_ids": ["spec-028:obl-cpu"],
+            }
+        ]
+        assessment["hypothesis_ids"].append("spec-028:req-03")
+
+        parsed, detail = nodes.validate_hypothesis_review(
+            review,
+            subtask=_hypothesis_package_subtask(),
+            investigation=_hypothesis_batch_investigation(),
+        )
+
+        self.assertIsNone(parsed)
+        self.assertIn("another obligation", detail)
+
     def test_second_iteration_does_not_redecide_manifest_hypothesis(self):
         subtask = _hypothesis_package_subtask()
         manifest = nodes.initial_hypothesis_manifest(subtask)

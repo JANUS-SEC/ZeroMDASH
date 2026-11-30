@@ -259,6 +259,10 @@ def critic_subtask(state: ZeroMDASHState, *, backends=None) -> dict:
                     + "keep coverage open and add a concrete required hypothesis. "
                     + "new_hypothesis_decisions must contain decisions only for hypotheses "
                     + "newly discovered in this investigation pass.\n"
+                    + "obligation_assessments.hypothesis_ids contains only existing "
+                    + "hypothesis_results. Put newly required IDs in the same assessment's "
+                    + "required_hypothesis_ids, never in hypothesis_ids, and never use "
+                    + "them to satisfy an obligation.\n"
                     + "Current-iteration discovery IDs: "
                     + json.dumps(current_discovery_ids, ensure_ascii=False)
                     + "\nPrevious invalid JSON:\n"

@@ -109,13 +109,19 @@ For a work package, output the batch Review in `./output.schema.json`:
   "new_hypothesis_decisions": [
     {"hypothesis_id": "spec-001:hyp-02", "decision": "accept" | "merge" | "reject", "merge_target_id": "spec-001:hyp-01", "reasoning": "..."}
   ],
-  "coverage_verdict": {"status": "closed" | "open", "reasoning": "...", "obligation_assessments": [{"obligation_id": "spec-001:obl-01", "status": "satisfied" | "open", "hypothesis_ids": ["spec-001:hyp-01"], "reasoning": "..."}], "counterexample_attempts": [{"dimension": "...", "cases": ["case A", "case B"], "result": "...", "evidence": ["path:line"]}], "unresolved_cases": []},
+  "coverage_verdict": {"status": "closed" | "open", "reasoning": "...", "obligation_assessments": [{"obligation_id": "spec-001:obl-01", "status": "satisfied" | "open", "hypothesis_ids": ["spec-001:hyp-01"], "required_hypothesis_ids": ["spec-001:hyp-03"], "reasoning": "..."}], "counterexample_attempts": [{"dimension": "...", "cases": ["case A", "case B"], "result": "...", "evidence": ["path:line"]}], "unresolved_cases": []},
   "required_hypotheses": [{"hypothesis_id": "spec-001:hyp-03", "statement": "...", "obligation_ids": ["spec-001:obl-02"], "domain_refs": {}}],
   "feedback": {"gaps": ["..."], "requested_evidence": ["..."], "next_focus": "..."}
 }
 ```
 
 JSON only. `selected_skills` must be a subset of catalog names.
+
+`hypothesis_ids` contains only existing `hypothesis_results` used as evidence.
+For an `open` assessment, put newly proposed IDs in
+`required_hypothesis_ids`, and declare them in `required_hypotheses`. These IDs
+are pending work, not evidence. Do not use them for a `satisfied` assessment.
+Keep both arrays empty when an open obligation has no relevant existing result.
 
 Emit the Review JSON as stdout, write the exact same JSON object to
 `review.json` in the current working directory, or do both. ZeroMDASH removes

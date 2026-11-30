@@ -791,6 +791,14 @@ EOF/取消会唤醒所有等待恢复的任务并阻止新 agent 调用，已有
 进程允许完成。恢复记录写入 `runtime_recovery.jsonl`，临时配置写入成功结束时的
 `final_state.json`。人工重试的 attempt 日志带 `recovery-N`，不覆盖耗尽的日志。
 
+Hypothesis package 的 obligation assessment 严格区分当前证据与后续工作：
+`hypothesis_ids` 只能引用本轮 `hypothesis_results`；`required_hypothesis_ids`
+只能引用同 obligation 下新声明的 `required_hypotheses`，且只可用于 `open`
+assessment。pending hypothesis 不构成证据，也不能使 obligation 或 package 闭合。
+对于早期 critic 把 required ID 混写进 `hypothesis_ids` 的输出，validator 将其
+归一化到 `required_hypothesis_ids`；完全未知的 ID、跨 obligation 引用和
+`satisfied` 中的 pending 引用仍会被拒绝。
+
 DSH adapter 额外处理 subprocess timeout：若该 invocation 在超时前生成了相对
 启动快照发生变化、非空且可解析为 JSON object 的 `finding.json`，adapter 会结束
 等待并把该文件交回上述 artifact fallback；完整 schema 仍由 orchestrator 的同一

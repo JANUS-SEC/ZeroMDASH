@@ -51,7 +51,7 @@ work package 输出 `./output.schema.json` 中的 batch Review：
     "status": "closed",
     "reasoning": "...",
     "obligation_assessments": [
-      {"obligation_id": "spec-001:obl-01", "status": "satisfied", "hypothesis_ids": ["spec-001:hyp-01"], "reasoning": "..."}
+      {"obligation_id": "spec-001:obl-01", "status": "satisfied", "hypothesis_ids": ["spec-001:hyp-01"], "required_hypothesis_ids": [], "reasoning": "..."}
     ],
     "counterexample_attempts": [
       {"dimension": "...", "cases": ["case A", "case B"], "result": "...", "evidence": ["path:line"]}
@@ -62,6 +62,11 @@ work package 输出 `./output.schema.json` 中的 batch Review：
   "feedback": {"gaps": [], "requested_evidence": [], "next_focus": ""}
 }
 ```
+
+`hypothesis_ids` 只包含作为证据的现有 `hypothesis_results`。对于 `open`
+assessment，将新提出的 ID 写入 `required_hypothesis_ids`，并在
+`required_hypotheses` 中声明。这些 ID 表示待调查工作，不是证据，不能用于
+`satisfied` assessment；没有相关现有结果时 `hypothesis_ids` 可以为空数组。
 
 每个 hypothesis verdict 继续使用既有 vulnerability qualification、primitive、CVSS、
 patch 和 scope 字段。仅当所有保留 hypothesis 均为 `confirm`/`reject`、所有 obligation
