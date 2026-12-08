@@ -12,6 +12,8 @@ DEFAULT_POC_CONFIG: dict[str, Any] = {
     "max_strategies_per_round": 3,
     "max_debug_rounds_per_strategy": 4,
     "max_no_progress_rounds": 2,
+    "prepare_max_attempts": 3,
+    "prepare_max_no_progress_rounds": 2,
     "verification_runs": 3,
     "verification_min_matches": 2,
 }
@@ -35,6 +37,10 @@ def normalize_poc_config(value: dict[str, Any] | None, *, force_enabled: bool = 
         config["enabled"] = True
     if config["backend"] != "agent_sandbox":
         raise ValueError("only poc.backend=agent_sandbox is currently implemented")
+    for key in ("prepare_max_attempts", "prepare_max_no_progress_rounds"):
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"poc.{key} must be a positive integer")
     if config["verification_min_matches"] > config["verification_runs"]:
         raise ValueError("poc.verification_min_matches cannot exceed verification_runs")
     return config

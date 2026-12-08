@@ -18,3 +18,4 @@ YYYY-MM-DD-<target>-<short-slug>.md
 |---|---|---|
 | 2026-10-15 | [KVM SVM TLB flush 丢失漏洞漏报](2026-10-15-kvm-svm-tlb-flush-lost-on-failed-vmrun.md) | 漏报 |
 | 2026-11-30 | [gVisor patch-001 critic 引用校验失败导致扫描暂停](2026-11-30-gvisor-patch-001-critic-reference-validation-pause.md) | 流程暂停 |
+| 2026-11-30 | [gVisor VULN-007 环境准备失败未重试](2026-11-30-gvisor-poc-prepare-environment-retry.md) | PoC 环境失败 |

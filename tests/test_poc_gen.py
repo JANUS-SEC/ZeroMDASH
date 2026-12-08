@@ -360,6 +360,20 @@ class PocFindingsCapTest(unittest.TestCase):
                         results = service.run()
                     self.assertEqual(len(results), expected)
 
+    def test_prepare_retry_config_defaults_and_validation(self):
+        from zeromdash.poc_gen.config import normalize_poc_config
+
+        config = normalize_poc_config(None)
+        self.assertEqual(config["prepare_max_attempts"], 3)
+        self.assertEqual(config["prepare_max_no_progress_rounds"], 2)
+        for key in ("prepare_max_attempts", "prepare_max_no_progress_rounds"):
+            for value in (0, -1, True, "3"):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(
+                    ValueError,
+                    rf"poc\.{key} must be a positive integer",
+                ):
+                    normalize_poc_config({key: value})
+
 
 class PocGenNodeTest(unittest.TestCase):
     def test_node_reports_selection_stats(self):
@@ -538,6 +552,178 @@ class PocGenServiceTest(unittest.TestCase):
             result = PocGenService(self.state).run()[0]
         self.assertEqual(result["status"], "environment_failed")
         self.assertFalse(result["source_integrity_ok"])
+
+    def test_prepare_retries_failed_environment_with_visible_reason(self):
+        service = PocGenService(self.state)
+        workdir = Path(self.tmp.name) / "prepare-retry"
+        workdir.mkdir()
+        failed = {
+            "status": "failed",
+            "environment_manifest": {
+                "backend": "agent_sandbox",
+                "rootfs": "bundle-a2/rootfs",
+            },
+            "summary": "rootfs staging mismatch",
+            "error": "bundle-a2/rootfs does not exist",
+            "failure": {
+                "reason": "rootfs was staged outside the OCI bundle",
+                "retryable": True,
+                "evidence": ["runsc returned ENOENT"],
+                "repair_plan": ["restage rootfs under bundle-a2/rootfs"],
+            },
+        }
+        ready = {
+            "status": "ready",
+            "environment_manifest": {
+                "backend": "agent_sandbox",
+                "readiness_checks": [{"command": "smoke", "exit_code": 0}],
+            },
+            "summary": "ready",
+            "error": "",
+        }
+        responses = [failed, ready]
+        prompts: list[str] = []
+
+        def fake_call(phase, prompt, subtask_id, validate, **kwargs):
+            del phase, subtask_id, kwargs
+            prompts.append(prompt)
+            payload = responses[len(prompts) - 1]
+            valid, failure = validate(payload)
+            self.assertEqual(valid, payload, failure)
+            return payload, []
+
+        with patch.object(service, "_call", side_effect=fake_call):
+            prepared, errors = service._prepare(_record(), workdir)
+
+        self.assertEqual(prepared["status"], "ready")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Retry cause: rootfs was staged outside the OCI bundle", prompts[1])
+        match = re.search(r"Previous environment attempt: (/\S+\.json)", prompts[1])
+        self.assertIsNotNone(match)
+        previous_attempt = json.loads(Path(match.group(1)).read_text())
+        self.assertEqual(
+            previous_attempt["failure"]["reason"],
+            "rootfs was staged outside the OCI bundle",
+        )
+        self.assertEqual(len(prepared["environment_attempts"]), 2)
+        self.assertEqual(
+            prepared["environment_attempts"][0]["failure"]["reason"],
+            "rootfs was staged outside the OCI bundle",
+        )
+
+    def test_prepare_stops_on_non_retryable_failure(self):
+        service = PocGenService(self.state)
+        workdir = Path(self.tmp.name) / "prepare-no-retry"
+        workdir.mkdir()
+        failed = {
+            "status": "failed",
+            "environment_manifest": {"backend": "agent_sandbox"},
+            "summary": "unsupported",
+            "error": "kernel interface unavailable",
+            "failure": {
+                "reason": "kernel interface unavailable",
+                "retryable": False,
+            },
+        }
+        calls = 0
+
+        def fake_call(phase, prompt, subtask_id, validate, **kwargs):
+            del phase, prompt, subtask_id, kwargs
+            nonlocal calls
+            calls += 1
+            valid, failure = validate(failed)
+            self.assertEqual(valid, failed, failure)
+            return failed, []
+
+        with patch.object(service, "_call", side_effect=fake_call):
+            prepared, errors = service._prepare(_record(), workdir)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(prepared["status"], "failed")
+        self.assertEqual(len(prepared["environment_attempts"]), 1)
+        self.assertIn("kernel interface unavailable", errors[0])
+
+    def test_prepare_stops_on_repeated_failure_signature(self):
+        service = PocGenService(self.state)
+        service.config["prepare_max_attempts"] = 3
+        service.config["prepare_max_no_progress_rounds"] = 2
+        workdir = Path(self.tmp.name) / "prepare-no-progress"
+        workdir.mkdir()
+        failed = {
+            "status": "failed",
+            "environment_manifest": {"backend": "agent_sandbox"},
+            "summary": "same failure",
+            "error": "binding bundle-a2/rootfs failed: ENOENT",
+            "failure": {
+                "reason": "rootfs path mismatch",
+                "retryable": True,
+            },
+        }
+        calls = 0
+
+        def fake_call(phase, prompt, subtask_id, validate, **kwargs):
+            del phase, prompt, subtask_id, kwargs
+            nonlocal calls
+            calls += 1
+            valid, failure = validate(failed)
+            self.assertEqual(valid, failed, failure)
+            return failed, []
+
+        with patch.object(service, "_call", side_effect=fake_call):
+            prepared, errors = service._prepare(_record(), workdir)
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(prepared["status"], "failed")
+        self.assertEqual(len(prepared["environment_attempts"]), 2)
+        self.assertIn("rootfs path mismatch", errors[0])
+
+    def test_environment_failed_result_preserves_attempt_evidence(self):
+        service = PocGenService(self.state)
+        plan = self._responses()["plan_poc"]
+        prepared = {
+            "status": "failed",
+            "environment_manifest": {
+                "backend": "agent_sandbox",
+                "last_readiness_check": "runsc ENOENT",
+            },
+            "summary": "environment failed",
+            "error": "binding bundle-a2/rootfs failed: ENOENT",
+            "failure": {
+                "reason": "rootfs path mismatch",
+                "retryable": True,
+            },
+            "environment_attempts": [
+                {
+                    "attempt": 1,
+                    "status": "failed",
+                    "error": "binding bundle-a2/rootfs failed: ENOENT",
+                    "failure": {
+                        "reason": "rootfs path mismatch",
+                        "retryable": True,
+                    },
+                }
+            ],
+        }
+        documents = {
+            "readme": "# VULN-001\nStatus: environment_failed",
+            "report": "# Reproduction report\nFinding: VULN-001\nStatus: environment_failed",
+        }
+        with patch.object(service, "_plan", return_value=(plan, [])), patch.object(
+            service,
+            "_prepare",
+            return_value=(
+                prepared,
+                ["[prepare_environment/VULN-001-prepare] environment preparation failed: rootfs path mismatch"],
+            ),
+        ), patch.object(service, "_release", return_value=(documents, [])):
+            result = service.run_record(_record())
+
+        self.assertEqual(result["status"], "environment_failed")
+        self.assertEqual(result["environment_manifest"], prepared["environment_manifest"])
+        self.assertEqual(len(result["environment_attempts"]), 1)
+        self.assertEqual(result["attempt_count"], 0)
+        self.assertIn("rootfs path mismatch", " ".join(result["errors"]))
 
 
 if __name__ == "__main__":

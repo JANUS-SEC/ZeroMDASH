@@ -701,6 +701,8 @@ poc:
   max_strategies_per_round: 3
   max_debug_rounds_per_strategy: 4
   max_no_progress_rounds: 2
+  prepare_max_attempts: 3
+  prepare_max_no_progress_rounds: 2
   verification_runs: 3
   verification_min_matches: 2
 
@@ -722,6 +724,12 @@ node:
 ```
 
 `enabled=false` 默认关闭高成本动态执行。普通扫描只有显式设为 true 才在报告后运行 PoC；`--till-node summary` 总是优先停止。两个 only-gen 模式会强制启用，不要求修改原配置。
+
+`prepare_max_attempts` 和 `prepare_max_no_progress_rounds` 只约束
+`prepare_environment_and_debugger` 的环境修复循环。每次失败尝试会保存到
+`poc/<run>/environment_attempts/attempt-N.json`，下一次 Agent 调用会读取上一次失败原因、
+证据和 repair plan；相同 failure signature 连续出现达到阈值时停止重试。预算耗尽后仍以
+`environment_failed` 终止，不进入 PoC 生成和执行阶段。
 
 当前 `agent_sandbox` 后端由所选 Agent runtime 的沙箱执行构建和运行，编排器校验结构化 observation、源码树 hash、Oracle 和复验结果。它不等于独立的容器/VM 不可信代码隔离后端；容器、VM、进程树资源控制和跨后端恢复仍是后续工作，不能把当前结果误解为已经完成这些隔离保证。
 

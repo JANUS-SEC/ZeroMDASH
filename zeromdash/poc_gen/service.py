@@ -51,7 +51,16 @@ class PocGenService:
         self.config = normalize_poc_config(state.get("poc_config"), force_enabled=True)
         self.repo_path = Path(state["repo_path"])
 
-    def _call(self, phase: str, prompt: str, subtask_id: str, validate: Validator) -> tuple[dict[str, Any] | None, list[str]]:
+    def _call(
+        self,
+        phase: str,
+        prompt: str,
+        subtask_id: str,
+        validate: Validator,
+        *,
+        attempt_log_subtask_id: str | None = None,
+        extra_context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, list[str]]:
         parsed: dict[str, Any] | None = None
         failure = ""
         node = POC_PHASE_NODES[phase]
@@ -82,10 +91,10 @@ class PocGenService:
             output_desc=f"a valid JSON object for PoC phase {phase}",
             validate=_validate,
             subtask_id=subtask_id,
-            attempt_log_subtask_id=subtask_id,
+            attempt_log_subtask_id=attempt_log_subtask_id or subtask_id,
             focus=focus,
             artifact_filenames=("output.json",),
-            extra_context={"poc_phase": phase},
+            extra_context={**(extra_context or {}), "poc_phase": phase},
         )
         return parsed, errors
 
@@ -122,18 +131,131 @@ class PocGenService:
             return {**payload, "oracle_spec": spec, "strategies": normalized}, ""
         return self._call("plan_poc", prompt, f"{record['finding_id']}-plan", validate)
 
+    @staticmethod
+    def _prepare_failure(payload: dict[str, Any]) -> dict[str, Any]:
+        raw_failure = payload.get("failure")
+        failure = dict(raw_failure) if isinstance(raw_failure, dict) else {}
+        reason = str(
+            failure.get("reason")
+            or payload.get("error")
+            or payload.get("summary")
+            or ""
+        ).strip()
+        if reason:
+            failure.setdefault("reason", reason)
+        retryable = failure.get("retryable")
+        if not isinstance(retryable, bool):
+            retryable = payload.get("retryable")
+        failure["retryable"] = retryable if isinstance(retryable, bool) else True
+        return failure
+
+    @staticmethod
+    def _prepare_signature(payload: dict[str, Any], failure: dict[str, Any]) -> str:
+        return sha256_text(
+            canonical_json(
+                {
+                    "error": str(payload.get("error") or ""),
+                    "reason": str(failure.get("reason") or ""),
+                }
+            )
+        )[:16]
+
     def _prepare(self, record: dict[str, Any], workdir: Path) -> tuple[dict[str, Any] | None, list[str]]:
-        prompt = prompts.POC_PREPARE_ENVIRONMENT.format(
-            plan_path=workdir / "plan.json",
-            request_path=workdir / "request.json",
-            repo_path=self.repo_path,
-            workdir=workdir,
-        )
-        def validate(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
-            if payload.get("status") not in {"ready", "failed"} or not isinstance(payload.get("environment_manifest"), dict):
-                return None, "prepare requires status=ready|failed and environment_manifest"
-            return payload, ""
-        return self._call("prepare_environment", prompt, f"{record['finding_id']}-prepare", validate)
+        attempts_dir = workdir / "environment_attempts"
+        attempts_dir.mkdir(parents=True, exist_ok=True)
+        subtask_id = f"{record['finding_id']}-prepare"
+        max_attempts = int(self.config["prepare_max_attempts"])
+        max_no_progress = int(self.config["prepare_max_no_progress_rounds"])
+        ledger: list[dict[str, Any]] = []
+        previous_attempt_path = ""
+        retry_reason = ""
+        previous_signature = ""
+        repeated = 0
+        last_prepared: dict[str, Any] | None = None
+        last_valid_prepared: dict[str, Any] | None = None
+        last_errors: list[str] = []
+
+        for attempt in range(1, max_attempts + 1):
+            prompt = prompts.POC_PREPARE_ENVIRONMENT.format(
+                plan_path=workdir / "plan.json",
+                request_path=workdir / "request.json",
+                repo_path=self.repo_path,
+                workdir=workdir,
+                prepare_attempt=attempt,
+                prepare_max_attempts=max_attempts,
+                previous_attempt_path=previous_attempt_path or "(none)",
+                retry_reason=retry_reason or "(none)",
+            )
+
+            def validate(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+                if payload.get("status") not in {"ready", "failed"} or not isinstance(payload.get("environment_manifest"), dict):
+                    return None, "prepare requires status=ready|failed and environment_manifest"
+                if "failure" in payload and not isinstance(payload.get("failure"), dict):
+                    return None, "prepare failure must be an object"
+                return payload, ""
+
+            prepared, errors = self._call(
+                "prepare_environment",
+                prompt,
+                subtask_id,
+                validate,
+                attempt_log_subtask_id=(
+                    subtask_id if attempt == 1 else f"{subtask_id}-repair-{attempt}"
+                ),
+                extra_context={
+                    "prepare_attempt": attempt,
+                    "prepare_max_attempts": max_attempts,
+                    "prepare_retry_reason": retry_reason,
+                    "prepare_previous_attempt_path": previous_attempt_path,
+                },
+            )
+            last_errors = errors
+            if prepared is None:
+                break
+
+            last_prepared = prepared
+            last_valid_prepared = prepared
+            status = str(prepared.get("status") or "")
+            failure = self._prepare_failure(prepared) if status == "failed" else {}
+            reason = str(failure.get("reason") or "").strip()
+            signature = self._prepare_signature(prepared, failure) if status == "failed" else ""
+            attempt_path = attempts_dir / f"attempt-{attempt}.json"
+            attempt_record = {
+                "attempt": attempt,
+                "status": status,
+                "summary": str(prepared.get("summary") or ""),
+                "error": str(prepared.get("error") or ""),
+                "failure": failure,
+                "signature": signature,
+                "environment_manifest": prepared.get("environment_manifest") or {},
+            }
+            atomic_write_json(attempt_path, attempt_record)
+            ledger.append(attempt_record)
+
+            if status == "ready":
+                prepared["environment_attempts"] = [dict(item) for item in ledger]
+                return prepared, errors
+
+            if failure.get("retryable") is False:
+                break
+            repeated = repeated + 1 if signature == previous_signature else 1
+            if repeated >= max_no_progress:
+                break
+            previous_attempt_path = str(attempt_path)
+            retry_reason = reason or "environment preparation failed without a reason"
+            previous_signature = signature
+
+        final_prepared = last_prepared or last_valid_prepared
+        if final_prepared is not None:
+            final_prepared["environment_attempts"] = [dict(item) for item in ledger]
+            if final_prepared.get("status") != "ready":
+                reason = str(self._prepare_failure(final_prepared).get("reason") or "").strip()
+                if reason:
+                    last_errors = [
+                        *last_errors,
+                        f"[prepare_environment/{subtask_id}] environment preparation failed: {reason}",
+                    ]
+        return final_prepared, last_errors
 
     def _generate(self, record: dict[str, Any], strategy: dict[str, Any], attempt_dir: Path, parent: dict[str, Any] | None, debug: dict[str, Any] | None) -> tuple[dict[str, Any] | None, list[str]]:
         workdir = attempt_dir.parent.parent
@@ -354,6 +476,7 @@ class PocGenService:
         status = "inconclusive"
         verification_details: dict[str, Any] = {}
         environment_manifest: dict[str, Any] = {}
+        environment_attempts: list[dict[str, Any]] = []
         try:
             plan, plan_errors = self._plan(record, workdir)
             errors.extend(plan_errors)
@@ -365,15 +488,46 @@ class PocGenService:
             atomic_write_json(workdir / "oracle.json", spec)
             prepared, prepare_errors = self._prepare(record, workdir)
             errors.extend(prepare_errors)
+            if prepared is not None:
+                environment_manifest = dict(prepared.get("environment_manifest") or {})
+                environment_attempts = [
+                    dict(item)
+                    for item in prepared.get("environment_attempts") or []
+                    if isinstance(item, dict)
+                ]
+                if environment_manifest:
+                    atomic_write_json(workdir / "environment.json", environment_manifest)
             if prepared is None or prepared.get("status") != "ready":
                 status = "environment_failed"
-                return self._finish(record, workdir, release_dir, status, attempts, best_attempt, errors, baseline_hash, environment_manifest, verification_details)
-            environment_manifest = prepared["environment_manifest"]
-            atomic_write_json(workdir / "environment.json", environment_manifest)
+                return self._finish(
+                    record,
+                    workdir,
+                    release_dir,
+                    status,
+                    attempts,
+                    best_attempt,
+                    errors,
+                    baseline_hash,
+                    environment_manifest,
+                    verification_details,
+                    environment_attempts,
+                )
             if tree_sha256(self.repo_path) != baseline_hash:
                 status = "environment_failed"
                 errors.append("source tree drift detected during environment preparation")
-                return self._finish(record, workdir, release_dir, status, attempts, best_attempt, errors, baseline_hash, environment_manifest, verification_details)
+                return self._finish(
+                    record,
+                    workdir,
+                    release_dir,
+                    status,
+                    attempts,
+                    best_attempt,
+                    errors,
+                    baseline_hash,
+                    environment_manifest,
+                    verification_details,
+                    environment_attempts,
+                )
 
             any_oracle = False
             valid_execution = False
@@ -439,7 +593,19 @@ class PocGenService:
                             any_oracle = any_oracle or verification_details.get("oracle_match_count", 0) > 0
                             if verdict == "validated":
                                 status = "validated"
-                                return self._finish(record, workdir, release_dir, status, attempts, best_attempt, errors, baseline_hash, environment_manifest, verification_details)
+                                return self._finish(
+                                    record,
+                                    workdir,
+                                    release_dir,
+                                    status,
+                                    attempts,
+                                    best_attempt,
+                                    errors,
+                                    baseline_hash,
+                                    environment_manifest,
+                                    verification_details,
+                                    environment_attempts,
+                                )
                         break
                     if observation.get("runner_status") in {"setup_failed", "runner_failed"}:
                         environment_failed = True
@@ -465,9 +631,34 @@ class PocGenService:
             errors.append(f"unhandled PoC generation error: {type(exc).__name__}: {exc}")
             if status != "validated":
                 status = "inconclusive"
-        return self._finish(record, workdir, release_dir, status, attempts, best_attempt, errors, baseline_hash, environment_manifest, verification_details)
+        return self._finish(
+            record,
+            workdir,
+            release_dir,
+            status,
+            attempts,
+            best_attempt,
+            errors,
+            baseline_hash,
+            environment_manifest,
+            verification_details,
+            environment_attempts,
+        )
 
-    def _finish(self, record: dict[str, Any], workdir: Path, release_dir: Path, status: str, attempts: list[dict[str, Any]], best_attempt: dict[str, Any] | None, errors: list[str], source_hash: str, environment: dict[str, Any], verification: dict[str, Any]) -> dict[str, Any]:
+    def _finish(
+        self,
+        record: dict[str, Any],
+        workdir: Path,
+        release_dir: Path,
+        status: str,
+        attempts: list[dict[str, Any]],
+        best_attempt: dict[str, Any] | None,
+        errors: list[str],
+        source_hash: str,
+        environment: dict[str, Any],
+        verification: dict[str, Any],
+        environment_attempts: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         integrity_ok = tree_sha256(self.repo_path) == source_hash
         if not integrity_ok and status == "validated":
             status = "environment_failed"
@@ -482,6 +673,7 @@ class PocGenService:
             "full_source_tree_hash": source_hash,
             "source_integrity_ok": integrity_ok,
             "environment_manifest": environment,
+            "environment_attempts": list(environment_attempts or []),
             "attempt_count": len(attempts),
             "attempts": attempts,
             "best_attempt": best_attempt,

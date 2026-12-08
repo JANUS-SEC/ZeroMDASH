@@ -1913,11 +1913,19 @@ Inspect the repository and prepare a build/debug approach for this finding.
 Read the plan from {plan_path} and the finding request from {request_path}.
 Repository: {repo_path}
 PoC work directory: {workdir}
+Environment preparation attempt: {prepare_attempt}/{prepare_max_attempts}
+Previous environment attempt: {previous_attempt_path}
+Retry cause: {retry_reason}
 Use only non-destructive setup/build inspection inside the runtime sandbox. Never patch source
 or binaries. Build artifacts must stay outside the canonical repository. Debugger use is
 observation-only. Return JSON only with status (ready|failed), environment_manifest (object),
-summary and error. The manifest must identify backend=agent_sandbox, toolchain/build profiles,
-and resource limitations.
+summary, error, and an optional failure object. The manifest must identify backend=agent_sandbox,
+toolchain/build profiles, resource limitations, and the readiness checks actually executed.
+For status=failed, include failure.reason, failure.retryable, failure.evidence and
+failure.repair_plan. Set retryable=false only when no safe environment repair is possible.
+If a previous environment attempt is present, read it before changing the environment. Do not
+repeat the same failed setup command or readiness check. Revalidate the exact OCI bundle root
+path and run the real smoke/readiness command before returning status=ready.
 """
 
 POC_GENERATE = """\
